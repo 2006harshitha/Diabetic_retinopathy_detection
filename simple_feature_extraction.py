@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""
+Simple feature extraction and risk detection script
+"""
+
+import argparse
+import numpy as np
+import cv2
+import tensorflow as tf
+import matplotlib.pyplot as plt
+from pathlib import Path
+import sys
+import pandas as pd
+
+def preprocess_retina_image(image_bgr: np.ndarray, image_size: tuple = (224, 224)) -> np.ndarray:
+    """Enhanced preprocessing for feature extraction"""
+    image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+    lab = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2LAB)
+    l_channel, a_channel, b_channel = cv2.split(lab)
+    
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+    l_enhanced = clahe.apply(l_channel)
+    enhanced = cv2.merge((l_enhanced, a_channel, b_channel))
+    enhanced = cv2.cvtColor(enhanced, cv2.COLOR_LAB2RGB)
+    
+    denoised = cv2.bilateralFilter(enhanced, 9, 75, 75)
+    resized = cv2.resize(denoised, image_size, interpolation=cv2.INTER_CUBIC)
+    normalized = resized.astype(np.float32) / 255.0
+    
+    return normalized
+
+def extract_traditional_features(image_bgr: np.ndarray, output_dir: Path) -> dict:
+    """Extract traditional lesion features"""
+    
+    print("🔬 Extracting Traditional Lesion Features...")
+    
+    # Convert to different channels
+    image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+    image_gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
+    
+    # Enhanced channels for better lesion detection
+    lab = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2LAB)
+    l_channel, a_channel, b_channel = cv2.split(lab)
+    
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    l_enhanced = clahe.apply(l_channel)
+    gray_eq = cv2.equalizeHist(image_gray)
+    green_eq = cv2.equalizeHist(image_rgb[:, :, 1])
+    
+    features = {}
+    
+    # 1. Microaneurysms (small dark lesions)
+    ma_blackhat = cv2.morphologyEx(green_eq, cv2.MORPH_BLACKHAT, 
+                                   cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    features['microaneurysms'] = ma_blackhat
+    
+    # 2. Hemorrhages (larger dark lesions)
+    he_blackhat = cv2.morphologyEx(green_eq, cv2.MORPH_BLACKHAT,
+                                   cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
+    features['hemorrhages'] = he_blackhat
+    
+    # 3. Hard Exudates (bright sharp lesions)
+    hard_tophat = cv2.morphologyEx(gray_eq, cv2.MORPH_TOPHAT,
+                                   cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+    features['hard_exudates'] = hard_tophat
+    
+    # 4. Soft Exudates (bright diffuse lesions)
+    blur = cv2.GaussianBlur(gray_eq, (21, 21), 0)
+    soft_resp = cv2.subtract(gray_eq, blur)
+    features['soft_exudates'] = soft_resp
+    
+    # 5. Blood Vessels
+    vessels = cv2.morphologyEx(l_enhanced, cv2.MORPH_GRADIENT,
+                               cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    features['blood_vessels'] = vessels
+    
+    # Save feature visualizations
+    feature_dir = output_dir / "extracted_features"
+    feature_dir.mkdir(parents=True, exist_ok=True)
+    
+    for name, feature_map in features.items():
+        # Normalize for visualization
+        viz = cv2.normalize(feature_map, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+        cv2.imwrite(str(feature_dir / f"{name}.png"), viz)
+        print(f"   ✅ Saved {name}: {feature_dir / f'{name}.png'}")
+    
+    return features
+
+def extract_deep_features(model, image_path: str, output_dir: Path) -> np.ndarray:
+    """Extract deep learning features from the model"""
+    
+    print("🧠 Extracting Deep Learning Features...")
+    
+    # Load and preprocess image
+    image = cv2.imread(image_path)
+    processed_image = preprocess_retina_image(image)
+    input_batch = np.expand_dims(processed_image, axis=0)
+    
+    # Find the global average pooling layer
+    gap_layer = None
+    for layer in model.layers:
+        if 'global_avg_pool' in layer.name.lower() or 'gap' in layer.name.lower():
+            gap_layer = layer
+            break
+    
+    if gap_layer is None:
+        # Fallback: use the layer before the final outputs
+        for layer in reversed(model.layers):
+            if 'dense' not in layer.name.lower() and 'output' not in layer.name.lower():
+                gap_layer = layer
+                break
+    
+    if gap_layer is None:
+        print("❌ Could not find suitable layer for feature extraction")
+        return np.array([])
+    
+    print(f"   📍 Using layer: {gap_layer.name}")
+    
+    # Create feature extractor
+    feature_extractor = tf.keras.Model(
+        inputs=model.inputs, 
+        outputs=gap_layer.output
+    )
+    
+    # Extract features
+    deep_features = feature_extractor.predict(input_batch, verbose=0)
+    
+    # Save features
+    if deep_features.size > 0:
+        features_df = pd.DataFrame(deep_features)
+        features_df.columns = [f"feature_{i}" for i in range(deep_features.shape[1])]
+        features_df.to_csv(output_dir / "deep_features.csv", index=False)
+        
+        print(f"   ✅ Extracted {deep_features.shape[1]} deep features")
+        print(f"   ✅ Saved to: {output_dir / 'deep_features.csv'}")
+    
+    return deep_features[0] if deep_features.size > 0 else np.array([])
+
+def detect_risk(model, image_path: str) -> dict:
+    """Detect DR and DME risk from the image"""
+    
+    print("🎯 Detecting Diabetic Retinopathy Risk...")
+    
+    # Load and preprocess image
+    image = cv2.imread(image_path)
+    processed_image = preprocess_retina_image(image)
+    input_batch = np.expand_dims(processed_image, axis=0)
+    
+    # Make prediction
+    predictions = model.predict(input_batch, verbose=0)
+    
+    dr_probs = predictions[0][0]
+    dme_probs = predictions[1][0]
+    
+    # Get predictions and confidence
+    dr_pred = np.argmax(dr_probs)
+    dme_pred = np.argmax(dme_probs)
+    dr_confidence = np.max(dr_probs) * 100
+    dme_confidence = np.max(dme_probs) * 100
+    
+    # Class names
+    dr_names = {0: "No DR", 1: "Mild DR", 2: "Moderate DR", 3: "Severe DR", 4: "Proliferative DR"}
+    dme_names = {0: "No Risk", 1: "Low Risk", 2: "High Risk"}
+    
+    results = {
+        'dr_pred': dr_pred,
+        'dr_name': dr_names[dr_pred],
+        'dr_confidence': dr_confidence,
+        'dr_probs': dr_probs,
+        'dme_pred': dme_pred,
+        'dme_name': dme_names[dme_pred],
+        'dme_confidence': dme_confidence,
+        'dme_probs': dme_probs
+    }
+    
+    print(f"   🩺 DR: {results['dr_name']} (Confidence: {dr_confidence:.1f}%)")
+    print(f"   💧 DME: {results['dme_name']} (Confidence: {dme_confidence:.1f}%)")
+    
+    return results
+
+def create_simple_visualization(image_path: str, traditional_features: dict, 
+                               risk_results: dict, output_dir: Path):
+    """Create simple visualization of results"""
+    
+    print("📊 Creating Visualization...")
+    
+    # Load original image
+    original_image = cv2.imread(image_path)
+    original_rgb = cv2.cvtColor(original_image, cv2.COLOR_BGR2RGB)
+    
+    # Create figure
+    fig, axes = plt.subplots(2, 4, figsize=(16, 8))
+    
+    # 1. Original Image
+    axes[0, 0].imshow(original_rgb)
+    axes[0, 0].set_title("Original Image", fontweight='bold')
+    axes[0, 0].axis('off')
+    
+    # 2-4. Traditional Features (only first 3 to fit)
+    feature_names = ['microaneurysms', 'hemorrhages', 'hard_exudates']
+    feature_titles = ['Microaneurysms', 'Hemorrhages', 'Hard Exudates']
+    
+    for i, (name, title) in enumerate(zip(feature_names, feature_titles)):
+        axes[0, i+1].imshow(traditional_features[name], cmap='hot')
+        axes[0, i+1].set_title(title, fontsize=10)
+        axes[0, i+1].axis('off')
+    
+    # 6. DR Prediction
+    dr_labels = ['No DR', 'Mild', 'Moderate', 'Severe', 'Proliferative']
+    dr_colors = ['green', 'yellow', 'orange', 'red', 'darkred']
+    bars = axes[1, 0].bar(dr_labels, risk_results['dr_probs'] * 100, color=dr_colors, alpha=0.7)
+    axes[1, 0].set_title(f"DR: {risk_results['dr_name']}")
+    axes[1, 0].set_ylabel("Probability (%)")
+    axes[1, 0].set_ylim(0, 100)
+    axes[1, 0].tick_params(axis='x', rotation=45)
+    
+    # Highlight predicted class
+    bars[risk_results['dr_pred']].set_edgecolor('black')
+    bars[risk_results['dr_pred']].set_linewidth(2)
+    
+    # 7. DME Prediction
+    dme_labels = ['No Risk', 'Low Risk', 'High Risk']
+    dme_colors = ['green', 'yellow', 'red']
+    bars = axes[1, 1].bar(dme_labels, risk_results['dme_probs'] * 100, color=dme_colors, alpha=0.7)
+    axes[1, 1].set_title(f"DME: {risk_results['dme_name']}")
+    axes[1, 1].set_ylabel("Probability (%)")
+    axes[1, 1].set_ylim(0, 100)
+    
+    # Highlight predicted class
+    bars[risk_results['dme_pred']].set_edgecolor('black')
+    bars[risk_results['dme_pred']].set_linewidth(2)
+    
+    # 8. Risk Summary
+    axes[1, 2].axis('off')
+    
+    # Determine overall risk
+    dr_risk = "Low" if risk_results['dr_pred'] <= 1 else "Moderate" if risk_results['dr_pred'] <= 2 else "High"
+    dme_risk = "Low" if risk_results['dme_pred'] <= 1 else "High"
+    overall_risk = "High" if dr_risk == "High" or dme_risk == "High" else "Moderate" if dr_risk == "Moderate" else "Low"
+    
+    risk_colors = {"Low": "green", "Moderate": "orange", "High": "red"}
+    
+    summary_text = f"""RISK SUMMARY
+    
+Overall Risk: {overall_risk}
+
+DR: {risk_results['dr_name']}
+Confidence: {risk_results['dr_confidence']:.1f}%
+
+DME: {risk_results['dme_name']}
+Confidence: {risk_results['dme_confidence']:.1f}%"""
+    
+    axes[1, 2].text(0.1, 0.5, summary_text, fontsize=10,
+                   bbox=dict(boxstyle="round,pad=0.3", facecolor=risk_colors[overall_risk], alpha=0.3),
+                   verticalalignment='center')
+    
+    # 9. Lesion Detection Summary
+    axes[1, 3].axis('off')
+    
+    lesion_stats = {
+        'Microaneurysms': np.sum(traditional_features['microaneurysms'] > 50),
+        'Hemorrhages': np.sum(traditional_features['hemorrhages'] > 50),
+        'Hard Exudates': np.sum(traditional_features['hard_exudates'] > 50),
+        'Soft Exudates': np.sum(traditional_features['soft_exudates'] > 50),
+    }
+    
+    lesion_text = "LESION DETECTION\n\n"
+    for lesion, count in lesion_stats.items():
+        status = "✓ Detected" if count > 0 else "✗ Not detected"
+        lesion_text += f"{lesion}: {status}\n"
+    
+    axes[1, 3].text(0.1, 0.5, lesion_text, fontsize=10,
+                   bbox=dict(boxstyle="round,pad=0.3", facecolor='lightblue', alpha=0.3),
+                   verticalalignment='center')
+    
+    plt.suptitle(f"Diabetic Retinopathy Analysis - {Path(image_path).name}", 
+                fontsize=14, fontweight='bold')
+    plt.tight_layout()
+    
+    # Save visualization
+    output_path = output_dir / "analysis_summary.png"
+    plt.savefig(output_path, dpi=300, bbox_inches='tight')
+    plt.close()
+    
+    print(f"   ✅ Saved analysis: {output_path}")
+
+def main():
+    parser = argparse.ArgumentParser(description="Extract features and detect DR risk")
+    parser.add_argument("--image", type=str, required=True, help="Path to the retinal image")
+    parser.add_argument("--model", type=str, default="outputs/idrid_multitask_model.keras", 
+                       help="Path to the trained model file")
+    parser.add_argument("--output", type=str, default="feature_analysis", 
+                       help="Output directory for results")
+    
+    args = parser.parse_args()
+    
+    # Setup
+    output_dir = Path(args.output)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    
+    print("🔬 FEATURE EXTRACTION & RISK DETECTION")
+    print("=" * 50)
+    print(f"📁 Image: {args.image}")
+    print(f"🧠 Model: {args.model}")
+    print(f"📊 Output: {output_dir}")
+    
+    # Check files
+    if not Path(args.image).exists():
+        print(f"❌ Image not found: {args.image}")
+        sys.exit(1)
+    
+    if not Path(args.model).exists():
+        print(f"❌ Model not found: {args.model}")
+        sys.exit(1)
+    
+    # Load model
+    try:
+        model = tf.keras.models.load_model(args.model, compile=False)
+        print(f"✅ Model loaded successfully")
+    except Exception as e:
+        print(f"❌ Error loading model: {e}")
+        sys.exit(1)
+    
+    # 1. Extract traditional features
+    image = cv2.imread(args.image)
+    traditional_features = extract_traditional_features(image, output_dir)
+    
+    # 2. Extract deep features
+    deep_features = extract_deep_features(model, args.image, output_dir)
+    
+    # 3. Detect risk
+    risk_results = detect_risk(model, args.image)
+    
+    # 4. Create visualization
+    create_simple_visualization(args.image, traditional_features, risk_results, output_dir)
+    
+    # 5. Summary report
+    print("\n" + "=" * 50)
+    print("📋 ANALYSIS COMPLETE")
+    print("=" * 50)
+    print(f"🩺 DR Risk: {risk_results['dr_name']} ({risk_results['dr_confidence']:.1f}% confidence)")
+    print(f"💧 DME Risk: {risk_results['dme_name']} ({risk_results['dme_confidence']:.1f}% confidence)")
+    print(f"📁 Results saved to: {output_dir}")
+    print(f"🖼️  Visualization: {output_dir / 'analysis_summary.png'}")
+    print(f"🔬 Lesion maps: {output_dir / 'extracted_features/'}")
+
+if __name__ == "__main__":
+    main()
